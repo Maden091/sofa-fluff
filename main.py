@@ -1,124 +1,142 @@
 #!/usr/bin/env python3
-"""Validate and deliver the bundled 1024x1024 Sofa Fluff Denial PNG."""
+"""Entrypoint for Sofa Fluff Denial v3.
+
+Validates the bundled square PNG artwork (sofa-fluff.png) using the Python
+standard library only, then exports entry.png and sofa-fluff.png to
+MAKEFUN_OUTPUT_DIR and/or /output when available. Exits 0 gracefully on
+read-only filesystems and works regardless of current working directory.
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
+import os
 import struct
 import sys
 import zlib
+from pathlib import Path
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-EXPECTED_WIDTH = 1024
-EXPECTED_HEIGHT = 1024
-VALID_BIT_DEPTHS = {8, 16}
-VALID_COLOR_TYPES = {2, 6}  # RGB or RGBA
+EXPECTED_SIZE = 1024
+MAX_BYTES = 1024 * 1024  # 1 MiB
 IMAGE_FILENAME = "sofa-fluff.png"
 
 
 def validate_png(data: bytes) -> tuple[int, int]:
-    """Validate PNG signature, IHDR dimensions/format, chunk CRCs, IDAT, and IEND."""
-    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
+    """Validate PNG signature and square IHDR metadata, returning (width, height)."""
+    if len(data) < 33:
+        raise ValueError(f"PNG file too short: {len(data)} bytes")
+    if len(data) > MAX_BYTES:
+        raise ValueError(f"PNG exceeds 1 MiB limit: {len(data)} bytes")
+    if data[:8] != PNG_SIGNATURE:
         raise ValueError("Invalid PNG signature")
 
-    offset = 8
-    total = len(data)
-    width = height = 0
-    saw_ihdr = False
-    saw_idat = False
-    saw_iend = False
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    chunk_type = data[12:16]
+    if chunk_type != b"IHDR" or ihdr_len != 13:
+        raise ValueError(f"Invalid IHDR chunk: type={chunk_type!r}, len={ihdr_len}")
 
+    width, height = struct.unpack(">II", data[16:24])
+    if width != height:
+        raise ValueError(f"Image must be square, got {width}x{height}")
+    if width != EXPECTED_SIZE:
+        raise ValueError(f"Expected {EXPECTED_SIZE}x{EXPECTED_SIZE}, got {width}x{height}")
+
+    # Verify full PNG chunk stream: bounds, CRC32, at least one IDAT, and final IEND.
+    offset = 8
+    has_idat = False
+    saw_iend = False
+    total = len(data)
     while offset < total:
         if offset + 12 > total:
-            raise ValueError("Truncated PNG chunk header")
-        chunk_len = struct.unpack(">I", data[offset : offset + 4])[0]
-        chunk_type = data[offset + 4 : offset + 8]
-        data_start = offset + 8
-        data_end = data_start + chunk_len
-        crc_end = data_end + 4
+            raise ValueError(f"Truncated PNG chunk header at offset {offset}")
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        ctype = data[offset + 4 : offset + 8]
+        chunk_end = offset + 8 + length
+        crc_end = chunk_end + 4
         if crc_end > total:
-            raise ValueError(f"Truncated PNG chunk: {chunk_type!r}")
+            raise ValueError(f"Truncated PNG chunk {ctype!r} at offset {offset}")
 
-        chunk_payload = data[data_start:data_end]
-        expected_crc = struct.unpack(">I", data[data_end:crc_end])[0]
-        actual_crc = zlib.crc32(chunk_type + chunk_payload) & 0xFFFFFFFF
+        expected_crc = struct.unpack(">I", data[chunk_end:crc_end])[0]
+        actual_crc = zlib.crc32(data[offset + 4 : chunk_end]) & 0xFFFFFFFF
         if actual_crc != expected_crc:
-            raise ValueError(f"CRC mismatch in PNG chunk {chunk_type!r}")
-
-        if not saw_ihdr:
-            if chunk_type != b"IHDR" or chunk_len != 13:
-                raise ValueError("First PNG chunk must be a 13-byte IHDR")
-            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(
-                ">IIBBBBB", chunk_payload
+            raise ValueError(
+                f"CRC mismatch in {ctype!r} chunk: expected {expected_crc:#010x}, got {actual_crc:#010x}"
             )
-            if (width, height) != (EXPECTED_WIDTH, EXPECTED_HEIGHT):
-                raise ValueError(
-                    f"Expected {EXPECTED_WIDTH}x{EXPECTED_HEIGHT} PNG, got {width}x{height}"
-                )
-            if bit_depth not in VALID_BIT_DEPTHS or color_type not in VALID_COLOR_TYPES:
-                raise ValueError(
-                    f"Unexpected PNG format: bit_depth={bit_depth}, color_type={color_type}"
-                )
-            if comp != 0 or flt != 0 or interlace not in (0, 1):
-                raise ValueError("Invalid PNG IHDR compression/filter/interlace flags")
-            saw_ihdr = True
-        elif chunk_type == b"IDAT" and chunk_len > 0:
-            saw_idat = True
-        elif chunk_type == b"IEND":
-            if chunk_len != 0:
-                raise ValueError("Malformed non-empty IEND chunk")
+
+        if ctype == b"IDAT":
+            has_idat = True
+        offset = crc_end
+        if ctype == b"IEND":
             saw_iend = True
-            if crc_end != total:
-                raise ValueError("Unexpected trailing bytes after IEND")
             break
 
-        offset = crc_end
-
-    if not (saw_ihdr and saw_idat and saw_iend):
-        raise ValueError("Incomplete PNG stream (missing IHDR, IDAT, or IEND)")
+    if not has_idat:
+        raise ValueError("PNG is missing IDAT image data")
+    if not saw_iend:
+        raise ValueError("PNG is missing IEND terminator")
 
     return width, height
 
 
-def write_best_effort(path: Path, data: bytes) -> bool:
-    """Write bytes to path, returning False if the filesystem is read-only."""
-    try:
-        path.write_bytes(data)
-        return True
-    except OSError:
-        return False
+def resolve_output_dirs() -> list[Path]:
+    """Collect distinct target output directories from env and /output."""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+
+    env_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if env_dir:
+        candidate = Path(env_dir)
+        key = os.path.normpath(str(candidate))
+        seen.add(key)
+        dirs.append(candidate)
+
+    default_output = Path("/output")
+    if default_output.is_dir():
+        key = os.path.normpath(str(default_output))
+        if key not in seen:
+            dirs.append(default_output)
+
+    return dirs
 
 
-def deliver(
-    source_path: Path | None = None,
-    output_dir: Path | None = None,
-) -> list[Path]:
-    """Load, validate, and deliver the bundled PNG when the output directory exists."""
-    script_dir = Path(__file__).resolve().parent
-    src = source_path if source_path is not None else script_dir / IMAGE_FILENAME
-    out = output_dir if output_dir is not None else Path("/output")
-
-    data = src.read_bytes()
-    width, height = validate_png(data)
-
+def write_outputs(data: bytes, output_dirs: list[Path], source_path: Path) -> list[Path]:
+    """Write entry.png and sofa-fluff.png into each output directory safely."""
     written: list[Path] = []
-    if out.is_dir():
-        for name in ("entry.png", IMAGE_FILENAME):
-            target = out / name
-            if write_best_effort(target, data):
-                written.append(target)
-
-    print(
-        f"Validated {src.name} ({width}x{height}, {len(data)} bytes); "
-        f"delivered {len(written)} file(s)."
-    )
+    resolved_source = source_path.resolve()
+    for out_dir in output_dirs:
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for name in ("entry.png", IMAGE_FILENAME):
+                dest = out_dir / name
+                if dest.resolve() == resolved_source:
+                    continue
+                dest.write_bytes(data)
+                written.append(dest)
+        except OSError as exc:
+            print(f"Notice: skipped writing to {out_dir} ({exc})", file=sys.stderr)
     return written
 
 
 def main() -> int:
-    deliver()
+    image_path = Path(__file__).resolve().parent / IMAGE_FILENAME
+    try:
+        data = image_path.read_bytes()
+    except OSError as exc:
+        print(f"Error: unable to read {image_path}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        width, height = validate_png(data)
+    except ValueError as exc:
+        print(f"Error: invalid artwork {image_path}: {exc}", file=sys.stderr)
+        return 1
+
+    written = write_outputs(data, resolve_output_dirs(), image_path)
+    print(f"OK: {IMAGE_FILENAME} verified ({width}x{height} PNG, {len(data)} bytes)")
+    for path in written:
+        print(f"Wrote: {path}")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
